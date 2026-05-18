@@ -13,9 +13,10 @@ import {
 const CBS_BASE_URL = 'https://apis.cbs.gov.il/series/data/list';
 
 const SERIES_IDS = {
-  starts: 674180,       // broken — kept for future recovery
-  completions: 674280,  // גמר בנייה — סך הכל
-  activeStock: 674320,  // בבנייה פעילה — סך הכל (used to derive starts)
+  starts: 674180,          // broken — kept for future recovery
+  completions: 674280,     // גמר בנייה — סך הכל
+  activeStock: 674320,     // בבנייה פעילה — סך הכל (used to derive starts)
+  populationTotal: 3763,   // אוכלוסייה קבועה, בסוף התקופה, סך הכל (monthly, in thousands)
 };
 
 const REVALIDATE_SECONDS = 60 * 60;
@@ -125,6 +126,34 @@ function round(n: number) {
   return Math.round(n);
 }
 
+function getLatestObsValue(obs: Obs[]) {
+  const rows = obs
+    .map((item) => {
+      const parsed = parseObsPeriod(String(item.TimePeriod));
+      const value = Number(item.Value);
+
+      if (!parsed || !Number.isFinite(value)) return null;
+
+      return {
+        year: parsed.year,
+        month: parsed.month ?? 12,
+        value,
+      };
+    })
+    .filter((x): x is { year: number; month: number; value: number } => x !== null)
+    .sort((a, b) => {
+      if (a.year !== b.year) return b.year - a.year;
+      return b.month - a.month;
+    });
+
+  return rows[0] ?? null;
+}
+
+function normalizePopulationValue(value: number) {
+  // בהרבה סדרות של הלמ״ס אוכלוסייה מגיעה באלפים
+  return value < 100_000 ? Math.round(value * 1000) : Math.round(value);
+}
+
 function getYearProgress(now: Date) {
   const startOfYear = new Date(now.getFullYear(), 0, 1);
   const endOfYear = new Date(now.getFullYear() + 1, 0, 1);
@@ -206,10 +235,11 @@ export async function GET(req: NextRequest) {
   const canonicalCity = resolveCanonicalCityName(requestedCity);
   const canonicalHouseholdsCity = resolveHouseholdsCity(requestedCity);
 
-  const [startsRaw, completionsRaw, activeRaw] = await Promise.all([
+  const [startsRaw, completionsRaw, activeRaw, populationRaw] = await Promise.all([
     fetchCbsSeries(SERIES_IDS.starts),
     fetchCbsSeries(SERIES_IDS.completions),
     fetchCbsSeries(SERIES_IDS.activeStock),
+    fetchCbsSeries(SERIES_IDS.populationTotal),
   ]);
 
   const directStartsByYear = aggregateByYear(startsRaw.obs);
@@ -217,6 +247,11 @@ export async function GET(req: NextRequest) {
   const activeByYear = aggregateByYear(activeRaw.obs);
 
   const latestObservedCompletionsPeriod = getLatestObservedPeriod(completionsRaw.obs);
+
+  const latestPopulationObs = getLatestObsValue(populationRaw.obs);
+  const latestNationalPopulation = latestPopulationObs
+    ? normalizePopulationValue(latestPopulationObs.value)
+    : null;
 
   // Derive starts: starts_N = completions_N + (active_N − active_{N-1})
   const derivedStartsByYear = new Map<number, number>();
@@ -412,6 +447,15 @@ export async function GET(req: NextRequest) {
         year: householdsSnapshot.national.year,
         households: householdsSnapshot.national.households,
         annualGrowth: householdsSnapshot.national.annualGrowth,
+        currentEstimate: projectHouseholdsToDate(householdsSnapshot.national, now),
+        population: latestNationalPopulation
+          ? {
+              year: latestPopulationObs?.year ?? null,
+              month: latestPopulationObs?.month ?? null,
+              value: latestNationalPopulation,
+              sourceSeriesId: SERIES_IDS.populationTotal,
+            }
+          : null,
       },
       city: canonicalHouseholdsCity
         ? {
@@ -434,6 +478,11 @@ export async function GET(req: NextRequest) {
       occupiedDwellings,
       vacancyRate,
       households: currentHouseholdsEstimate,
+      population: latestNationalPopulation,
+      householdsMethod: cityHouseholdsData
+        ? 'city-households-projected-from-snapshot'
+        : 'national-households-projected-from-snapshot',
+      populationSeriesId: SERIES_IDS.populationTotal,
       surplusDeficit: snapshotSurplusDeficit,
       dwellingsPerHousehold: snapshotDwellingsPerHousehold,
       scope: cityStock && cityHouseholdsData ? 'city' : 'national',
@@ -452,6 +501,7 @@ export async function GET(req: NextRequest) {
       startsSeriesUpdatedAt: startsRaw.update,
       completionsSeriesUpdatedAt: completionsRaw.update,
       activeStockSeriesUpdatedAt: activeRaw.update,
+      populationSeriesUpdatedAt: populationRaw.update,
       forecastMethod: startsSource !== 'none' ? 'starts-lag' : 'completions-avg-3y',
       forecastBaseline: startsSource !== 'none' ? null : recentCompletionsAvg,
       startsSource,
@@ -477,9 +527,12 @@ export async function GET(req: NextRequest) {
     debug: {
       startsError: startsRaw.error,
       completionsError: completionsRaw.error,
+      populationError: populationRaw.error,
       yearsFound: years.length,
       asOfDate,
       dataCutoff: latestObservedCompletionsPeriod,
+      latestPopulationObs,
+      latestNationalPopulation,
     },
 
     generatedAt: new Date().toISOString(),
